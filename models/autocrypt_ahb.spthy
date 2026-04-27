@@ -1,0 +1,83 @@
+theory Autocrypt_AHB
+
+begin
+
+builtins: asymmetric-encryption, hashing
+
+// A simple constructor for the AHB tag:
+// ahb_tag(sender, receiver, peer_public_key)
+functions:
+  ahb_tag/3
+
+// -----------------------------
+// Key generation (very simple)
+// -----------------------------
+rule GenKey:
+  [ Fr(~ltk) ]
+  --[ GenKey($U) ]->
+  [ !Ltk($U, ~ltk), !Pk($U, pk(~ltk)) ]
+
+rule Get_pk:
+  [ !Pk(U, pkU) ]
+  -->
+  [ !Pk(U, pkU), Out(pkU) ]
+
+// -----------------------------
+// Autocrypt-style key gossip
+// -----------------------------
+rule SendGossip:
+  [ !Pk($U, pkU) ]
+  --[ GossipSend($U, pkU) ]->
+  [ !Pk($U, pkU),
+    Out(< 'gossip', $U, pkU >)
+  ]
+
+rule RecvGossip:
+  [ In(< 'gossip', U, pkU >) ]
+  --[ GossipRecv(U, pkU) ]->
+  [ PeerKey(U, pkU) ]
+
+// -----------------------------
+// Simple encrypted chat WITH AHB
+// -----------------------------
+//
+// Sender A believes pkB is B's key (via PeerKey(B, pkB)):
+//   - Picks fresh message ~m
+//   - Computes AHB = ahb_tag(A, B, pkB)
+//   - Encrypts <~m, AHB> under pkB
+//   - Sends 'chat' with claimed sender A
+// -----------------------------
+rule SendChat:
+  [ PeerKey(B, pkB), Fr(~m) ]
+  --[ AppSend($A, B, ~m) ]->
+  [ Out(< 'chat', $A,
+          aenc(< ~m, ahb_tag($A, B, pkB) >, pkB)
+       >)
+  ]
+
+// Receiver X:
+//   - Receives <'chat', A, C> but we pattern-match C directly as
+//     aenc(< m, ahb_tag(A, X, pk(~ltkX)) >, pk(~ltkX))
+//   - This enforces that the ciphertext must contain a correct AHB
+//     bound to (A, X, pk(~ltkX)).
+//   - Then we record AppRecv(A, X, m).
+// -----------------------------
+rule RecvChat:
+  [ In(< 'chat', A,
+        aenc(< m, ahb_tag(A, $X, pk(~ltkX)) >, pk(~ltkX))
+      >),
+    !Ltk($X, ~ltkX)
+  ]
+  --[ AppRecv(A, $X, m) ]->
+  [ !Ltk($X, ~ltkX) ]
+
+// -----------------------------
+// Authenticity lemma (same as base)
+// -----------------------------
+lemma chat_origin:
+  "All A X m #i.
+     AppRecv(A, X, m) @ #i
+   ==>
+     (Ex #j. AppSend(A, X, m) @ #j)"
+
+end

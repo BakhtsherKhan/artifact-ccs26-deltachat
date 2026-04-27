@@ -1,0 +1,201 @@
+theory Autocrypt_AHB_DBS_Fixed
+
+begin
+
+builtins: asymmetric-encryption, hashing
+
+// ------------------------------------------------------------------
+// Public functions
+// ------------------------------------------------------------------
+
+// Legacy 3-argument AHB tag (kept for comparison, not used here)
+functions:
+  ahb_tag/3
+
+// Strengthened, device-aware AHB tag:
+//   ahb_star( sender_account, sender_device,
+//             receiver_account, receiver_device,
+//             chan_id )
+functions:
+  ahb_star/5
+
+// ------------------------------------------------------------------
+// Long-term keys and device ownership
+// ------------------------------------------------------------------
+//
+// Each account U can own multiple devices D.
+// Every (U,D) has its own long-term key pair ~ltk, pk(~ltk).
+// We also record !OwnsDevice(U,D) to model account–device binding.
+// ------------------------------------------------------------------
+
+rule GenKey:
+  [ Fr(~ltk) ]
+  --[ GenKey($U, $D) ]->
+  [ !Ltk($U, $D, ~ltk),
+    !Pk($U, $D, pk(~ltk)),
+    !OwnsDevice($U, $D)
+  ]
+
+// ------------------------------------------------------------------
+// Export a device public key (Autocrypt-style key gossip seed)
+//   Out(< 'pk', U, D, pkUD >)
+// ------------------------------------------------------------------
+
+rule Get_pk:
+  [ !Pk(U, D, pkUD) ]
+  -->
+  [ !Pk(U, D, pkUD),
+    Out(< 'pk', U, D, pkUD >)
+  ]
+
+// ------------------------------------------------------------------
+// Autocrypt key gossip, now per device
+//   - Sender gossips:  ('gossip', U, D, pkUD)
+//   - Receiver records: PeerKey(U, D, pkUD)
+// ------------------------------------------------------------------
+
+rule SendGossip:
+  [ !Pk($U, $D, pkUD) ]
+  --[ GossipSend($U, $D, pkUD) ]->
+  [ !Pk($U, $D, pkUD),
+    Out(< 'gossip', $U, $D, pkUD >)
+  ]
+
+rule RecvGossip:
+  [ In(< 'gossip', U, D, pkUD >) ]
+  --[ GossipRecv(U, D, pkUD) ]->
+  [ PeerKey(U, D, pkUD) ]
+
+// ------------------------------------------------------------------
+// Abstracted DBS: device-bound channel authorisation
+// ------------------------------------------------------------------
+//
+// We abstract the effect of the DBS layer by a fact:
+//
+//   ChanAuth(A, DA, B, DB, chan)
+//
+// meaning: device (A,DA) is authorised to send on a logical
+// channel 'chan' to device (B,DB).  In a concrete protocol this
+// would be installed via secure sync with secret tokens; here we
+// model it via a dedicated rule the attacker cannot trigger.
+//
+// ------------------------------------------------------------------
+
+rule SetupChannel:
+  [ !OwnsDevice(A, DA),
+    !OwnsDevice(B, DB),
+    Fr(~chan)
+  ]
+  --[ ChannelSetup(A, DA, B, DB, ~chan) ]->
+  [ !OwnsDevice(A, DA),
+    !OwnsDevice(B, DB),
+    ChanAuth(A, DA, B, DB, ~chan)
+  ]
+
+// ------------------------------------------------------------------
+// (Optional) abstract sync: we record that some sync action happened,
+// but we do not let it create ChanAuth directly.
+// This keeps ChanAuth under the control of SetupChannel only.
+// ------------------------------------------------------------------
+
+rule SyncSend:
+  [ !OwnsDevice(U, D1),
+    !OwnsDevice(U, D2),
+    Fr(~s)
+  ]
+  --[ SyncSend(U, D1, D2, ~s) ]->
+  [ Out(< 'sync', U, D1, D2, ~s >) ]
+
+rule SyncRecv:
+  [ In(< 'sync', U, D1, D2, s >),
+    !OwnsDevice(U, D2)
+  ]
+  --[ SyncApply(U, D1, D2, s) ]->
+  [ !OwnsDevice(U, D2) ]
+
+
+// ------------------------------------------------------------------
+// Strengthened AHB+DBS chat sending
+// ------------------------------------------------------------------
+//
+// Sender: account A, device DA
+// Receiver: account B, device DB
+//
+// Preconditions:
+//   - Sender believes pkBDev is a key for (B,DB):
+//         PeerKey(B, DB, pkBDev)
+//   - Sender holds channel authorisation:
+//         ChanAuth(A, DA, B, DB, chan)
+//   - Fresh message ~m
+//
+// Message:
+//   Out(
+//     < 'chat', A, DA,
+//       aenc( < ~m, ahb_star(A,DA,B,DB,chan) >,
+//              pkBDev ) >
+//   )
+//
+// ------------------------------------------------------------------
+
+rule SendChat_Fixed:
+  [ PeerKey(B, DB, pkBDev),
+    ChanAuth($A, $DA, B, DB, chan),
+    Fr(~m)
+  ]
+  --[ AppSend($A, $DA, B, ~m) ]->
+  [ Out(
+      < 'chat', $A, $DA,
+        aenc(< ~m, ahb_star($A, $DA, B, DB, chan) >, pkBDev)
+      >
+    )
+  ]
+
+// ------------------------------------------------------------------
+// Strengthened AHB+DBS chat receiving
+// ------------------------------------------------------------------
+//
+// Device (B,DB) with long-term key ~ltkB:
+//
+//   - Decrypts ciphertext with ~ltkB
+//   - Requires that inside we see:
+//         < m, ahb_star(A,DA,B,DB,chan) >
+//   - Requires the channel authorisation fact:
+//         ChanAuth(A,DA,B,DB,chan)
+//   - If both checks pass, raises AppRecv(A,DA,B,DB,m)
+//
+// No rule under attacker control can produce ChanAuth, so the
+// attacker cannot cause AppRecv without going through SetupChannel
+// and SendChat_Fixed.
+//
+// ------------------------------------------------------------------
+
+rule RecvChat_Fixed:
+  [
+    In(
+      < 'chat', A, DA,
+        aenc(< m, ahb_star(A, DA, B, DB, chan) >,
+             pk(~ltkB))
+      >
+    ),
+    !Ltk(B, DB, ~ltkB),
+    ChanAuth(A, DA, B, DB, chan)
+  ]
+  --[ AppRecv(A, DA, B, DB, m) ]->
+  [ !Ltk(B, DB, ~ltkB) ]
+
+
+// ------------------------------------------------------------------
+// Authenticity goal in the fixed model
+// ------------------------------------------------------------------
+//
+// If some device (B,DB) records receiving m from (A,DA), then
+// there must have been a corresponding AppSend(A,DA,B,m).
+// ------------------------------------------------------------------
+
+lemma chat_origin_fixed:
+  "All A DA B DB m #i.
+     AppRecv(A, DA, B, DB, m) @ #i
+   ==>
+     (Ex #j. AppSend(A, DA, B, m) @ #j)"
+
+end

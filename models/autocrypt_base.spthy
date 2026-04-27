@@ -1,0 +1,59 @@
+theory Autocrypt_Base
+
+begin
+
+builtins: asymmetric-encryption, hashing
+
+// -----------------------------
+// Key generation (very simple)
+// -----------------------------
+rule GenKey:
+  [ Fr(~ltk) ]
+  --[ GenKey($U) ]->
+  [ !Ltk($U, ~ltk), !Pk($U, pk(~ltk)) ]
+
+rule Get_pk:
+  [ !Pk(U, pkU) ]
+  -->
+  [ !Pk(U, pkU), Out(pkU) ]
+
+// -----------------------------
+// Autocrypt-style key gossip
+// -----------------------------
+rule SendGossip:
+  [ !Pk($U, pkU) ]
+  --[ GossipSend($U, pkU) ]->
+  [ !Pk($U, pkU),
+    Out(< 'gossip', $U, pkU >)
+  ]
+
+rule RecvGossip:
+  [ In(< 'gossip', U, pkU >) ]
+  --[ GossipRecv(U, pkU) ]->
+  [ PeerKey(U, pkU) ]
+
+// -----------------------------
+// Simple encrypted chat (no AHB)
+// -----------------------------
+rule SendChat:
+  [ PeerKey(B, pkB), Fr(~m) ]
+  --[ AppSend($A, B, ~m) ]->
+  [ Out(< 'chat', $A, aenc(~m, pkB) >) ]
+
+rule RecvChat:
+  [ In(< 'chat', A, C >),
+    !Ltk($X, ~ltkX)
+  ]
+  --[ AppRecv(A, $X, adec(C, ~ltkX)) ]->
+  [ !Ltk($X, ~ltkX) ]
+
+// -----------------------------
+// Authenticity lemma (expected to FAIL here)
+// -----------------------------
+lemma chat_origin:
+  "All A X m #i.
+     AppRecv(A, X, m) @ #i
+   ==>
+     (Ex #j. AppSend(A, X, m) @ #j)"
+
+end

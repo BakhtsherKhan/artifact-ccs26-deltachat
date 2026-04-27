@@ -1,0 +1,114 @@
+theory Autocrypt_AHB_DBS
+
+begin
+
+builtins: asymmetric-encryption, hashing
+
+// AHB tag: ahb_tag(sender_account, receiver_account, peer_public_key)
+functions:
+  ahb_tag/3
+
+// -------------------------------------------------------
+// Per-device long-term keys
+//   - U  = account (user identity)
+//   - D  = device identifier (phone1, laptop, ...)
+//   - ~ltk = per-device long-term secret key
+// -------------------------------------------------------
+rule GenKey:
+  [ Fr(~ltk) ]
+  --[ GenKey($U, $D) ]->
+  [ !Ltk($U, $D, ~ltk),
+    !Pk($U, $D, pk(~ltk))
+  ]
+
+// -------------------------------------------------------
+// Export a specific device public key
+//   Out(< 'pk', U, D, pkUD >)
+// -------------------------------------------------------
+rule Get_pk:
+  [ !Pk(U, D, pkUD) ]
+  -->
+  [ !Pk(U, D, pkUD),
+    Out(< 'pk', U, D, pkUD >)
+  ]
+
+// -------------------------------------------------------
+// Autocrypt-style key gossip, now per-device
+//   - Sender gossips:  ('gossip', U, D, pkUD)
+//   - Receiver records: PeerKey(U, D, pkUD)
+// -------------------------------------------------------
+rule SendGossip:
+  [ !Pk($U, $D, pkUD) ]
+  --[ GossipSend($U, $D, pkUD) ]->
+  [ !Pk($U, $D, pkUD),
+    Out(< 'gossip', $U, $D, pkUD >)
+  ]
+
+rule RecvGossip:
+  [ In(< 'gossip', U, D, pkUD >) ]
+  --[ GossipRecv(U, D, pkUD) ]->
+  [ PeerKey(U, D, pkUD) ]
+
+// -------------------------------------------------------
+// Encrypted chat with AHB in a multi-device world
+//
+//  Sender account  A, device DA
+//  Receiver account B, device DB
+//
+//  Precondition:
+//    - Sender believes pkBDev is a public key for (B, DB):
+//         PeerKey(B, DB, pkBDev)
+//    - Picks fresh message ~m
+//    - Computes AHB = ahb_tag(A, B, pkBDev)
+//    - Encrypts <~m, AHB> under pkBDev
+//    - Sends: < 'chat', A, DA, aenc(<~m, ahb_tag(A,B,pkBDev)>, pkBDev) >
+// -------------------------------------------------------
+rule SendChat:
+  [ PeerKey(B, DB, pkBDev),
+    Fr(~m)
+  ]
+  --[ AppSend($A, $DA, B, ~m) ]->
+  [ Out(
+      < 'chat', $A, $DA,
+        aenc(< ~m, ahb_tag($A, B, pkBDev) >, pkBDev)
+      >
+    )
+  ]
+
+// -------------------------------------------------------
+// Receiver side:
+//
+//  Device (B, DB) with secret key ~ltkB
+//  - Decrypts ciphertext with ~ltkB
+//  - Pattern enforces that inside we see:
+//        < m, ahb_tag(A, B, pk(~ltkB)) >
+//    i.e., AHB is bound to (A,B, pk of THIS device)
+//  - If pattern matches, we record AppRecv(A,DA,B,DB,m)
+// -------------------------------------------------------
+rule RecvChat:
+  [
+    In(
+      < 'chat', A, DA,
+        aenc(< m, ahb_tag(A, B, pk(~ltkB)) >, pk(~ltkB))
+      >
+    ),
+    !Ltk(B, DB, ~ltkB)
+  ]
+  --[ AppRecv(A, DA, B, DB, m) ]->
+  [ !Ltk(B, DB, ~ltkB) ]
+
+// -------------------------------------------------------
+// Authenticity lemma (device-aware)
+//
+//  If some device (B, DB) records receiving a message m
+//  from (A, DA), then there must have been a corresponding
+//  send event from that (A, DA) to B.
+// -------------------------------------------------------
+lemma chat_origin:
+  "All A DA B DB m #i.
+     AppRecv(A, DA, B, DB, m) @ #i
+   ==>
+     (Ex #j. AppSend(A, DA, B, m) @ #j)"
+
+end
+
